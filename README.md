@@ -5,7 +5,18 @@
 
 This directory provides **LGPL-3.0 relink kits** for all closed-source PlayStation Vita ports that still statically link **[vitaGL](https://github.com/Rinnegatamante/vitaGL)** and **[vitaShaRK](https://github.com/Rinnegatamante/vitaShaRK)** by Rinnegatamante.
 
-Ports that have already been migrated to **VitaRender** (or already publish their full source code) do not link `vitaGL` and are not listed here. Previous ports that used **vitaGL** may also be migrated (or rebuilt directly from source) once each game's source code is released.
+Ports that have already been migrated to **VitaRender** (or already publish their full source code) do not link `vitaGL` and are not listed here.
+
+> [!WARNING]
+> **Ports not listed here (no longer using `vitaGL`):**
+> - **Devil May Cry 3** *(migrated to VitaRender)*
+> - **Marvel VS Capcom 2** *(migrated to VitaRender)*
+> - **Sonic Riders** *(migrated to VitaRender)*
+> - **The House of the Dead 2** *(migrated to VitaRender)*
+> - **The Simpsons Arcade** *(migrated to VitaRender — source code already public)*
+> - **HYPER DRAGON BALL Z** *(does not use `vitaGL`)*
+>
+> These ports no longer link `vitaGL` in their current builds. Anyone who prefers to migrate them to `vitaGL` will be able to do so as soon as each port's full source code is released.
 
 ## Purpose
 
