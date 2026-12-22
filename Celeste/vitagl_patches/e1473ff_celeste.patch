@@ -1,0 +1,529 @@
+diff --git a/source/buffers.c b/source/buffers.c
+index 9ef4257..de8f345 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -417,9 +417,10 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ 
+ 	// Allocating a new buffer
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+-	if (gpu_buf->scratch)
++	if (gpu_buf->scratch) {
+ 		gpu_buf->ptr = vgl_reserve_data_pool(size);
+-	else
++		gpu_buf->scratch_frame = vgl_framecount;
++	} else
+ #endif
+ 		gpu_buf->ptr = gpu_buf->alloc_func(size);	
+ 
+@@ -475,26 +476,44 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 
+ #ifndef BUFFERS_SPEEDHACK
+ 	// Allocating a new buffer
+-	if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
++	// (Celeste port: also for a write past the buffer's end, which grows the buffer and keeps its
++	// bytes. The port (src/vita_gl.c) re-specifies a stream buffer only as far as the upload that
++	// follows reaches, where FNA3D re-specifies all of it for every upload, and with
++	// SKIP_ERROR_HANDLING nothing stops a later upload from writing past that end.)
++	GLboolean grow = offset + size > gpu_buf->size;
++#if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
++	// (Celeste port: also for a scratch buffer reserved in an earlier frame. Its slice of the circular
++	// pool is handed out again 3 frames on, and an overflowed reservation is freed 4 frames on, so a
++	// write in place there could land in another buffer's or a uniform's memory of a frame in flight.
++	// FNA3D re-specifies its buffers before each upload (Discard); SpriteBatch's Immediate sprites
++	// write without it.)
++	if (grow || (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) || (gpu_buf->scratch && gpu_buf->scratch_frame != vgl_framecount)) {
++#else
++	if (grow || (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ))) {
++#endif
++		int32_t old_size = gpu_buf->size, new_size = grow ? (int32_t)(offset + size) : old_size;
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+-		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : gpu_buf->alloc_func(gpu_buf->size);
++		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(new_size) : gpu_buf->alloc_func(new_size);
++		gpu_buf->scratch_frame = vgl_framecount;
+ #else
+-		uint8_t *ptr = gpu_buf->alloc_func(gpu_buf->size);
++		uint8_t *ptr = gpu_buf->alloc_func(new_size);
+ #endif
+ 
+ #ifdef LOG_ERRORS
+ 		if (!ptr) {
+-			vgl_log("%s:%d glBufferSubData failed to alloc a buffer of %ld bytes. Buffer content won't be updated.\n", __FILE__, __LINE__, gpu_buf->size);
++			vgl_log("%s:%d glBufferSubData failed to alloc a buffer of %ld bytes. Buffer content won't be updated.\n", __FILE__, __LINE__, new_size);
+ 			return;
+ 		}
+ #endif
+ 
+-		// Copying up previous data combined to modified data
+-		if (offset > 0)
+-			vgl_memcpy(ptr, gpu_buf->ptr, offset);
++		// Copying up previous data combined to modified data (Celeste port: of the old memory only
++		// as far as it went; past it, as past any re-specification, nothing was written)
++		int32_t head = offset < old_size ? (int32_t)offset : old_size;
++		if (head > 0)
++			vgl_memcpy(ptr, gpu_buf->ptr, head);
+ 		vgl_memcpy(ptr + offset, data, size);
+-		if (gpu_buf->size - size - offset > 0)
+-			vgl_memcpy(ptr + offset + size, (uint8_t *)gpu_buf->ptr + offset + size, gpu_buf->size - size - offset);
++		if (old_size - size - offset > 0)
++			vgl_memcpy(ptr + offset + size, (uint8_t *)gpu_buf->ptr + offset + size, old_size - size - offset);
+ 
+ 		// Marking previous content for deletion
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+@@ -503,7 +522,10 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 			mark_as_dirty(gpu_buf->ptr);
+ 
+ 		gpu_buf->ptr = ptr;
++		gpu_buf->size = new_size;
+ 		gpu_buf->last_frame = OBJ_NOT_USED;
++		if (grow)
++			__atomic_add_fetch(&vgl_port_buffer_grows, 1, __ATOMIC_RELAXED);
+ 	} else
+ #endif
+ 	{
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 08326ae..585c6d8 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -122,9 +122,9 @@ char vgl_file_cache_path[256];
+ 		} \
+ 	}
+ 
+-#define handle_packed_vbo_attrib() \
++#define handle_packed_vbo_attrib(skipped) \
+ 	if (cur_vao->vertex_attrib_state & (1 << attr_idx)) { \
+-		attributes[i].offset = cur_vao->vertex_attrib_offsets[attr_idx]; \
++		attributes[i].offset = cur_vao->vertex_attrib_offsets[attr_idx] - (skipped); \
+ 	} else { \
+ 		disable_draw_attrib(i) \
+ 	}	
+@@ -388,6 +388,27 @@ typedef struct {
+ #endif
+ } program;
+ 
++// The whole vertices before the lowest attribute offset of a packed vertex buffer: they go into the
++// stream address, since SceGxmVertexAttribute.offset has 16 bits and a vertex buffer is often bound
++// thousands of vertices in (FNA3D, which does not get base vertex draws here, moves the attribute
++// pointers by base vertex * stride; SpriteBatch's second texture of a batch past vertex 2730 lost its
++// vertices to the truncation)
++static inline __attribute__((always_inline)) uint32_t packed_vbo_skipped_bytes(program *p) {
++	uint32_t lowest = 0xFFFFFFFF, stride = 0;
++	for (int i = 0; i < p->attr_num; i++) {
++		uint8_t attr_idx = p->attr_map[i];
++		if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
++			uint32_t attr_stride = cur_vao->vertex_stream_config[attr_idx].stride;
++			if (stride && attr_stride != stride)
++				return 0;
++			stride = attr_stride;
++			if (cur_vao->vertex_attrib_offsets[attr_idx] < lowest)
++				lowest = cur_vao->vertex_attrib_offsets[attr_idx];
++		}
++	}
++	return stride ? lowest - lowest % stride : 0;
++}
++
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ enum {
+ 	VERTEX_LAYOUT_MULTI_DRAW,
+@@ -459,7 +480,7 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
+ 	if (is_packed) {
+ 		uint32_t stride = cur_vao->vertex_stream_config[first_attr_idx].stride;
+ 		if (target_vbo) {
+-			ptrs[0] = (uint8_t *)target_vbo->ptr + first * stride;
++			ptrs[0] = (uint8_t *)target_vbo->ptr + packed_vbo_skipped_bytes(p) + first * stride;
+ 			target_vbo->last_frame = vgl_framecount;
+ 		} else {
+ 			uint32_t size = packed_count * stride;
+@@ -1004,12 +1025,13 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 	// Gathering real attribute data pointers
+ 	if (is_packed) {
+ 		if (target_vbo) {
+-			ptrs[0] = (void *)target_vbo->ptr + lowest * streams[0].stride;
++			uint32_t skipped = packed_vbo_skipped_bytes(p);
++			ptrs[0] = (void *)target_vbo->ptr + skipped + lowest * streams[0].stride;
+ 			target_vbo->last_frame = vgl_framecount;
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+ 				attributes[i].regIndex = p->attr[attr_idx].regIndex;
+-				handle_packed_vbo_attrib();
++				handle_packed_vbo_attrib(skipped);
+ 			}
+ 		} else {
+ 			ptrs[0] = gpu_alloc_mapped_temp((highest - lowest) * streams[0].stride);
+@@ -1268,12 +1290,13 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 	// Gathering real attribute data pointers
+ 	if (is_packed) {
+ 		if (target_vbo) {
+-			ptrs[0] = (void *)target_vbo->ptr + first * streams[0].stride;
++			uint32_t skipped = packed_vbo_skipped_bytes(p);
++			ptrs[0] = (void *)target_vbo->ptr + skipped + first * streams[0].stride;
+ 			target_vbo->last_frame = vgl_framecount;
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+ 				attributes[i].regIndex = p->attr[attr_idx].regIndex;
+-				handle_packed_vbo_attrib();
++				handle_packed_vbo_attrib(skipped);
+ 			}
+ 		} else {
+ #ifdef SAFER_DRAW_SPEEDHACK
+@@ -1600,12 +1623,13 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 	// Gathering real attribute data pointers
+ 	if (is_packed) {
+ 		if (target_vbo) {
+-			ptrs[0] = (void *)target_vbo->ptr;
++			uint32_t skipped = packed_vbo_skipped_bytes(p);
++			ptrs[0] = (void *)target_vbo->ptr + skipped;
+ 			target_vbo->last_frame = vgl_framecount;
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+ 				attributes[i].regIndex = p->attr[attr_idx].regIndex;
+-				handle_packed_vbo_attrib();
++				handle_packed_vbo_attrib(skipped);
+ 			}
+ 		} else {
+ #ifdef SAFER_DRAW_SPEEDHACK
+diff --git a/source/gxm.c b/source/gxm.c
+index 622c30a..a9a59a7 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -115,6 +115,12 @@ int frame_elem_purge_idx = 0; // Index for currently populatable purge list elem
+ int frame_rt_purge_idx = 0; // Index for currently populatable purge list rendertarget
+ static int frame_purge_clean_idx = 1;
+ SceUID gc_mutex[2];
++#ifndef HAVE_SINGLE_THREADED_GC
++// Celeste port: garbage collector cycles asked for (each signal of gc_mutex[0]) and done (each
++// advance of frame_purge_clean_idx), so that a thread can wait for the cycle it asked for
++static uint32_t gc_cycles_asked = 0;
++static uint32_t gc_cycles_done = 0;
++#endif
+ static int gc_thread_priority = 0x10000100;
+ static int gc_thread_affinity = 0;
+ static uint8_t gxm_display_rt_size = 1; // Number of scenes per frame to use for the display rendertarget
+@@ -311,6 +317,8 @@ int garbage_collector(unsigned int args, void *arg) {
+ 		frame_elem_purge_idx = 0;
+ 		frame_rt_purge_idx = 0;
+ #ifndef HAVE_SINGLE_THREADED_GC
++		// (Celeste port: the frees above are visible before the count says the cycle is done)
++		__atomic_add_fetch(&gc_cycles_done, 1, __ATOMIC_RELEASE);
+ 		sceKernelSignalSema(gc_mutex[1], 1);
+ 	}
+ #ifndef HAVE_PTHREAD
+@@ -319,6 +327,25 @@ int garbage_collector(unsigned int args, void *arg) {
+ #endif
+ }
+ 
++#ifndef HAVE_SINGLE_THREADED_GC
++// Celeste port: one more garbage collector cycle, waited for. The emergency allocation path
++// (utils/gpu_utils.c) used to wake the collector and sleep 1 s for it to run, up to 4 times
++// per failed allocation: 1-4 s freezes. Waiting on gc_mutex[1] does not work instead: it counts
++// up to FRAME_PURGE_FREQ free slots, so a wait returns at once while slots are left. The cycles
++// are counted instead: this one is done when the collector has done as many cycles as were asked
++// for up to it (it does them in order, each advancing frame_purge_clean_idx), well under a
++// millisecond after it is asked. The wait still ends after the second upstream slept.
++void vgl_gc_cycle_wait(void) {
++	sceKernelWaitSema(gc_mutex[1], 1, NULL);
++	uint32_t ticket = __atomic_add_fetch(&gc_cycles_asked, 1, __ATOMIC_SEQ_CST);
++	sceKernelSignalSema(gc_mutex[0], 1);
++	SceUInt64 until = sceKernelGetProcessTimeWide() + 1000000;
++	while ((int32_t)(__atomic_load_n(&gc_cycles_done, __ATOMIC_ACQUIRE) - ticket) < 0 && sceKernelGetProcessTimeWide() < until) {
++		sceKernelDelayThread(100);
++	}
++}
++#endif
++
+ GLboolean start_shader_compiler(void) {
+ 	shark_set_allocators(vglMalloc, vglFree);
+ 	is_shark_online = shark_init(NULL) >= 0;
+@@ -590,6 +617,31 @@ static inline __attribute__((always_inline)) void scene_end(void) {
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }
+ 
++// Celeste port: the valid region of the next scene on a framebuffer (vglSetNextSceneRegion), used once.
++// The GPU loads and stores only the tiles within it: a scene that changes a corner of a big render
++// target no longer moves all of it through memory.
++static SceGxmValidRegion next_region;
++static GLboolean next_region_set = GL_FALSE;
++
++void vglSetNextSceneRegion(int x_max, int y_max) {
++	next_region_set = x_max >= 0 && y_max >= 0;
++	next_region.xMax = x_max;
++	next_region.yMax = y_max;
++}
++
++static const SceGxmValidRegion *take_next_region(int width, int height) {
++	if (!next_region_set)
++		return NULL;
++	next_region_set = GL_FALSE;
++	if (next_region.xMax >= width - 1 && next_region.yMax >= height - 1)
++		return NULL;
++	if (next_region.xMax > width - 1)
++		next_region.xMax = width - 1;
++	if (next_region.yMax > height - 1)
++		next_region.yMax = height - 1;
++	return &next_region;
++}
++
+ void scene_reset(void) {
+ 	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
+ 		scene_not_flushed = GL_TRUE;
+@@ -654,7 +706,14 @@ void scene_reset(void) {
+ 			
+ 			// If the depthbuffer is dirty, we re-gen it
+ 			if (!(active_write_fb->depthbuffer_state & DEPTHBUFFER_READY)) {
+-				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL, VGL_FRAMEBUFFER_MSAA(active_write_fb));
++				// Celeste port: a framebuffer with no depth/stencil attachment gets a depth surface
++				// without memory (as DEPTH_STENCIL_HACK does for all): depth tests still work on chip
++				// within a scene, and 2D render targets no longer take a hidden depth buffer each.
++				if (active_write_fb->depthbuffer_state == DEPTHBUFFER_MISSING)
++					vglDepthStencilSurfaceInit(&active_write_fb->depthbuffer, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M, SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR,
++						VGL_ALIGN(active_write_fb->width, SCE_GXM_TILE_SIZEX), NULL, NULL);
++				else
++					init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL, VGL_FRAMEBUFFER_MSAA(active_write_fb));
+ 				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
+ 				active_write_fb->depthbuffer_state |= DEPTHBUFFER_READY;
+ 			}
+@@ -694,7 +753,7 @@ void scene_reset(void) {
+ #else
+ 			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target,
+ #endif
+-					NULL, NULL, NULL,
++					take_next_region(active_write_fb->width, active_write_fb->height), NULL, NULL,
+ 					&active_write_fb->colorbuffer,
+ 					active_write_fb->depthbuffer_ptr);
+ #ifdef LOG_ERRORS
+@@ -832,6 +891,15 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 		vgl_log("%s:%d Circular pool overrun on frame %u (Total of %u bytes). This can cause performance issues. Consider increasing its size with vglSetCircularPoolSize.\n", __FILE__, __LINE__, vgl_framecount - 1, circular_data_pool_ptr[vgl_circular_idx] - circular_data_pool_limit[vgl_circular_idx]);
+ 	}
+ #endif
++	// Celeste port: what this frame took of its slice (past the slice's end when it overflowed and
++	// the rest went to separate allocations), for vglGetMemStats
++	{
++		uint32_t used = (uint32_t)circular_data_pool_ptr[vgl_circular_idx] - (uint32_t)circular_data_pool[vgl_circular_idx];
++		if (used > vgl_port_pool_peak)
++			vgl_port_pool_peak = used;
++		if (circular_data_pool_ptr[vgl_circular_idx] > circular_data_pool_limit[vgl_circular_idx])
++			vgl_port_pool_overruns++;
++	}
+ 	vgl_circular_idx = vgl_framecount % gxm_display_buffer_count;
+ 	circular_data_pool_ptr[vgl_circular_idx] = circular_data_pool[vgl_circular_idx];
+ #endif
+@@ -1000,6 +1068,7 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 	garbage_collector(0, NULL);
+ #else
+ 	sceKernelWaitSema(gc_mutex[1], 1, NULL);
++	__atomic_add_fetch(&gc_cycles_asked, 1, __ATOMIC_SEQ_CST); // (Celeste port: see vgl_gc_cycle_wait)
+ 	sceKernelSignalSema(gc_mutex[0], 1);
+ #endif
+ }
+diff --git a/source/shared.h b/source/shared.h
+index b7984b0..71861e9 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -586,7 +586,11 @@ enum {
+ 
+ #ifndef DEPTH_STENCIL_HACK
+ static inline __attribute__((always_inline)) void mark_depth_stencil_as_dirty(SceGxmDepthStencilSurface *surface) {
+-	mark_as_dirty(surface->depthData);
++	// (Celeste port: a framebuffer without a depth attachment has no depth memory, see scene_reset;
++	// a NULL in the purge list would stop the garbage collector there)
++	if (surface->depthData) {
++		mark_as_dirty(surface->depthData);
++	}
+ 	if (surface->stencilData) {
+ 		mark_as_dirty(surface->stencilData);
+ 	}
+@@ -676,6 +680,7 @@ typedef struct {
+ 	uint32_t last_frame;
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+ 	GLboolean scratch;
++	uint32_t scratch_frame; // Celeste port: the frame whose slice of the circular pool holds ptr
+ #endif
+ 	GLboolean mapped;
+ } vbo;
+@@ -890,6 +895,12 @@ extern uint16_t *default_line_strips_idx_ptr; // sceGxm mapped progressive indic
+ extern int garbage_collector(unsigned int args, void *arg); // Garbage collector function
+ #endif
+ extern SceUID gc_mutex[2]; // Garbage collector mutex
++#ifndef HAVE_SINGLE_THREADED_GC
++void vgl_gc_cycle_wait(void); // Celeste port: asks the garbage collector for one cycle and waits for it (gxm.c)
++#endif
++extern uint32_t vgl_port_pool_peak; // Celeste port: most of its circular pool slice a frame used (vglGetMemStats)
++extern uint32_t vgl_port_pool_overruns; // Celeste port: frames that overflowed their slice (vglGetMemStats)
++extern uint32_t vgl_port_buffer_grows; // Celeste port: buffer uploads past a buffer's end, which grew it (vglGetMemStats)
+ extern GLboolean has_cached_mem; // Flag for whether to use cached memory for mempools or not
+ extern uint8_t gxm_display_buffer_count; // Display buffers count
+ 
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 463a3dc..1c9b8cb 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -50,6 +50,14 @@ uint8_t use_vram_for_usse = GL_FALSE;
+ // Newlib mempool usage setting
+ GLboolean use_extra_mem = GL_TRUE;
+ 
++// Celeste port: the application's callback for an allocation the GPU mapped pools had no room for
++// (vglSetAllocFailCallback), and the statistics vglGetMemStats returns
++static GLboolean (*alloc_fail_cb)(uint32_t size) = NULL;
++static uint32_t port_emergencies = 0, port_emergency_failures = 0, port_emergency_us = 0;
++uint32_t vgl_port_pool_peak = 0;
++uint32_t vgl_port_pool_overruns = 0;
++uint32_t vgl_port_buffer_grows = 0;
++
+ static inline __attribute__((always_inline)) uint64_t morton_1(uint64_t x) {
+ 	x = x & 0x5555555555555555;
+ 	x = (x | (x >> 1)) & 0x3333333333333333;
+@@ -95,6 +103,14 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
++	// Celeste port: memory the application holds back comes before newlib's heap (which its runtime
++	// needs) and the emergency path (vglSetAllocFailCallback)
++	if (alloc_fail_cb && alloc_fail_cb(size)) {
++		vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
++		vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
++		vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
++		vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
++	}
+ 	if (use_extra_mem) {
+ 		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
+ 	}
+@@ -107,6 +123,13 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_aligned_for_
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
+ 	vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
++	// (Celeste port: as above)
++	if (alloc_fail_cb && alloc_fail_cb(size)) {
++		vgl_alloc_attempt(alignment, size, VGL_MEM_VRAM)
++		vgl_alloc_attempt(alignment, size, VGL_MEM_RAM)
++		vgl_alloc_attempt(alignment, size, VGL_MEM_PHYCONT)
++		vgl_alloc_attempt(alignment, size, VGL_MEM_BUDGET)
++	}
+ 	if (use_extra_mem) {
+ 		res = vgl_memalign(alignment, size, VGL_MEM_EXTERNAL);
+ 	}
+@@ -154,6 +177,32 @@ static inline __attribute__((always_inline)) uint32_t vgl_cache_old_textures(siz
+ }
+ #endif
+ 
++void vglSetAllocFailCallback(GLboolean (*cb)(uint32_t size)) {
++	alloc_fail_cb = cb;
++}
++
++void vglGetMemStats(vglMemStats *stats) {
++	stats->emergency_allocs = __atomic_exchange_n(&port_emergencies, 0, __ATOMIC_RELAXED);
++	stats->emergency_failures = __atomic_exchange_n(&port_emergency_failures, 0, __ATOMIC_RELAXED);
++	stats->emergency_us = __atomic_exchange_n(&port_emergency_us, 0, __ATOMIC_RELAXED);
++	stats->pool_peak = __atomic_exchange_n(&vgl_port_pool_peak, 0, __ATOMIC_RELAXED);
++	stats->pool_overruns = __atomic_exchange_n(&vgl_port_pool_overruns, 0, __ATOMIC_RELAXED);
++	stats->buffer_grows = __atomic_exchange_n(&vgl_port_buffer_grows, 0, __ATOMIC_RELAXED);
++#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
++	stats->pool_slice = (uint32_t)circular_data_pool_limit[0] - (uint32_t)circular_data_pool[0];
++#else
++	stats->pool_slice = 0;
++#endif
++}
++
++// (Celeste port: one entry into the emergency path, its time and whether it found memory)
++static inline __attribute__((always_inline)) void count_emergency(SceUInt64 t0, void *res) {
++	__atomic_add_fetch(&port_emergencies, 1, __ATOMIC_RELAXED);
++	if (!res)
++		__atomic_add_fetch(&port_emergency_failures, 1, __ATOMIC_RELAXED);
++	__atomic_add_fetch(&port_emergency_us, (uint32_t)(sceKernelGetProcessTimeWide() - t0), __ATOMIC_RELAXED);
++}
++
+ int unsafe_allocator_counter = 0;
+ void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
+ 	// Performing a garbage collection cycle prior to attempting to allocate the memory again
+@@ -164,9 +213,8 @@ void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
+ #if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+ 	garbage_collector(0, NULL);
+ #else
+-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+-	sceKernelSignalSema(gc_mutex[0], 1);
+-	sceKernelDelayThread(1000000);
++	// (Celeste port: waits for the cycle instead of sceKernelDelayThread(1000000), see gxm.c)
++	vgl_gc_cycle_wait();
+ #endif
+ 
+ 	// Allocating requested memblock
+@@ -190,9 +238,8 @@ void *gpu_alloc_mapped_aligned_unsafe_for_gpu(size_t alignment, size_t size) {
+ #if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+ 	garbage_collector(0, NULL);
+ #else
+-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+-	sceKernelSignalSema(gc_mutex[0], 1);
+-	sceKernelDelayThread(1000000);
++	// (Celeste port: waits for the cycle instead of sceKernelDelayThread(1000000), see gxm.c)
++	vgl_gc_cycle_wait();
+ #endif
+ 
+ 	// Allocating requested memblock
+@@ -222,8 +269,10 @@ void *gpu_alloc_mapped_aligned_for_cpu(size_t alignment, size_t size) {
+ #ifdef LOG_ERRORS
+ 	vgl_log("%s:%d gpu_alloc_mapped_aligned_for_cpu failed with a requested size of %u bytes, attempting to forcefully free required memory.\n", __FILE__, __LINE__, size);
+ #endif
++	SceUInt64 t0 = sceKernelGetProcessTimeWide();
+ 	unsafe_allocator_counter = 0;
+ 	res = gpu_alloc_mapped_aligned_unsafe_for_cpu(alignment, size);
++	count_emergency(t0, res);
+ 
+ #ifdef LOG_ERRORS
+ 	if (!res) {
+@@ -252,8 +301,10 @@ void *gpu_alloc_mapped_aligned_for_gpu(size_t alignment, size_t size) {
+ #ifdef LOG_ERRORS
+ 	vgl_log("%s:%d gpu_alloc_mapped_aligned_for_gpu failed with a requested size of %u bytes, attempting to forcefully free required memory.\n", __FILE__, __LINE__, size);
+ #endif
++	SceUInt64 t0 = sceKernelGetProcessTimeWide();
+ 	unsafe_allocator_counter = 0;
+ 	res = gpu_alloc_mapped_aligned_unsafe_for_gpu(alignment, size);
++	count_emergency(t0, res);
+ 
+ #ifdef LOG_ERRORS
+ 	if (!res) {
+diff --git a/source/vgl.c b/source/vgl.c
+index 7d3f9b0..4589d88 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -162,6 +162,10 @@ static uint8_t *circular_data_pool_limit;
+ uint32_t circular_data_pool_size = CIRCULAR_POOL_SIZE_DEF;
+ uint8_t *vgl_reserve_data_pool(uint32_t size) {
+ #ifndef CIRCULAR_POOL_SPEEDHACK
++	// Celeste port: whole multiples of MEM_ALIGNMENT, so that every reservation starts aligned as
++	// gpu_alloc_mapped_for_cpu's blocks do. With scratch memory, stream buffers of any size come
++	// from here: a user index buffer of 6 * n bytes would leave the next vertex buffer 2-byte aligned.
++	size = VGL_ALIGN(size, MEM_ALIGNMENT);
+ 	uint8_t *res = circular_data_pool_ptr[vgl_circular_idx];
+ 	circular_data_pool_ptr[vgl_circular_idx] += size;
+ 	if (circular_data_pool_ptr[vgl_circular_idx] > circular_data_pool_limit[vgl_circular_idx]) {
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index ddc7a53..6453a53 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1315,6 +1315,28 @@ void vglSetupRuntimeShaderCompiler(shark_opt opt_level, int32_t use_fastmath, in
+ // Load a precompiled gxp binary to a given shader handle
+ void vglShaderGxpBinary(GLsizei count, const GLuint *handles, const void *binary, GLsizei length);
+ 
++// Celeste port: the next scene on a framebuffer covers only [0, x_max] x [0, y_max] (sceGxmBeginScene's
++// valid region); -1 cancels. Used once.
++void vglSetNextSceneRegion(int x_max, int y_max);
++
++// Celeste port: called when an allocation found no room in the GPU mapped pools (RAM, phycont, budget, VRAM),
++// before newlib's heap (vglUseExtraMem) and the emergency path (glFinish, then the deferred frees done early).
++// A callback that gave memory back returns GL_TRUE and the pools are tried again first. NULL: none. It must
++// not allocate through vitaGL's GL calls.
++void vglSetAllocFailCallback(GLboolean (*cb)(uint32_t size));
++
++// Celeste port: memory statistics since the last call (which starts them again).
++typedef struct {
++	uint32_t emergency_allocs; // allocations that took the emergency path
++	uint32_t emergency_failures; // ... and still found no memory
++	uint32_t emergency_us; // time spent in it
++	uint32_t pool_peak; // the most of the circular pool one frame took (bytes; past pool_slice when it overflowed)
++	uint32_t pool_slice; // the bytes of each frame's slice of the circular pool
++	uint32_t pool_overruns; // frames that overflowed their slice (the rest went to separate allocations)
++	uint32_t buffer_grows; // buffer uploads past the buffer's end, which grew it (its bytes kept)
++} vglMemStats;
++void vglGetMemStats(vglMemStats *stats);
++
+ // Perform a display buffer swap. Equivalent of eglSwapBuffers but allows support with Common Dialog.
+ void vglSwapBuffers(GLboolean has_commondialog);
+ 
