@@ -9,14 +9,11 @@ Ports that have already been migrated to **VitaRender** (or already publish thei
 
 > [!WARNING]
 > **Ports not listed here (no longer using `vitaGL`):**
-> - **Devil May Cry 3** *(migrated to VitaRender)*
-> - **Marvel VS Capcom 2** *(migrated to VitaRender)*
-> - **Sonic Riders** *(migrated to VitaRender)*
-> - **The House of the Dead 2** *(migrated to VitaRender)*
+> - **Sonic Riders** *(v1.10+ migrated to VitaRender)*
 > - **The Simpsons Arcade** *(migrated to VitaRender — source code already public)*
 > - **HYPER DRAGON BALL Z** *(does not use `vitaGL`)*
 >
-> These ports no longer link `vitaGL` in their current builds. Anyone who prefers to migrate them to `vitaGL` will be able to do so as soon as each port's full source code is released.
+> These ports do not link `vitaGL` in their current releases. Anyone who prefers to migrate them to `vitaGL` will be able to do so as soon as each port's full source code is released.
 
 ## Purpose
 
@@ -34,11 +31,14 @@ Under **GNU LGPL v3.0 Section 4(d)(0)**, users of applications statically linked
 | **Bioshock** *(Unfinished)* | `libbioshock_app.a` (3139 KiB) | Stock softfp | [Open Kit](Bioshock/) |
 | **Celeste** | `libceleste_app.a` (274 KiB) | Yes (`vitagl_patches/`) | [Open Kit](Celeste/) |
 | **Dead Rising Mobile** *(Unfinished)* | `libdeadrising_app.a` (2434 KiB) | Stock softfp | [Open Kit](Dead%20Rising%20Mobile/) |
+| **Devil May Cry 3** *(Legacy `vitaGL` build)* | `libdmc3_app.a` (46692 KiB) | Stock softfp | [Open Kit](Devil%20May%20Cry%203/) |
 | **DJMAX Ray** | `libdjmaxray_app.a` (2279 KiB) | Stock softfp | [Open Kit](DJMAX%20Ray/) |
 | **Katana Zero** *(Unfinished)* | `libkatanazero_app.a` (1197 KiB) | Yes (`vitagl_patches/`) | [Open Kit](Katana%20Zero/) |
+| **Marvel VS Capcom 2** *(Legacy `vitaGL` build)* | `libmvc2_app.a` (2844 KiB) | Stock softfp | [Open Kit](Marvel%20VS%20Capcom%202/) |
 | **Resident Evil Degeneration** | `libredegeneration_app.a` (284 KiB) | Stock softfp | [Open Kit](Resident%20Evil%20Degeneration/) |
 | **Resident Evil Mercenaries VS** | `libremercvs_app.a` (2502 KiB) | Stock softfp | [Open Kit](Resident%20Evil%20Mercenaries%20VS/) |
 | **Tap Sonic** | `libtapsonic_app.a` (972 KiB) | Stock softfp | [Open Kit](Tap%20Sonic/) |
+| **The House of the Dead 2** *(Legacy `vitaGL` build)* | `libhotd2_app_part1..4.a` (147 MiB LTO) | Stock softfp | [Open Kit](The%20House%20of%20the%20Dead%202/) |
 | **THE KING OF FIGHTERS-A 2012** | `libkof2012_app.a` (238 KiB) | Stock softfp | [Open Kit](THE%20KING%20OF%20FIGHTERS-A%202012/) |
 | **Vita-ngage** *(Unfinished)* | `libngage_vita_app.a` (732 KiB) | Stock softfp | [Open Kit](Vita-ngage/) |
 
